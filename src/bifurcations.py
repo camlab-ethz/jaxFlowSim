@@ -83,8 +83,18 @@ def solve_bifurcation(
 
     k = jnp.sqrt(1.5 * gammas)
 
-    j = calculate_jacobian_bifurcation(u0, k, a0s, betas)  # pylint: disable=E1111
-    u = newton_raphson(calculate_f_bifurcation, j, u0, a0s, betas)
+    w = jnp.array(
+        [
+            u0[0] + 4.0 * k[0] * u0[3],
+            u0[1] - 4.0 * k[1] * u0[4],
+            u0[2] - 4.0 * k[2] * u0[5],
+        ]
+    )
+    u = newton_raphson(
+        lambda x: calculate_f_bifurcation(x, k, w, a0s, betas),
+        lambda x: calculate_jacobian_bifurcation(x, k, a0s, betas),
+        u0,
+    )
 
     return update_bifurcation(u, a0s, betas, gammas, p_exts)
 
@@ -153,17 +163,26 @@ def calculate_jacobian_bifurcation(
 
 @jaxtyped(typechecker=typechecker)
 def calculate_f_bifurcation(
-    u0s: HexaFloat, a0s: TripleFloat, betas: TripleFloat
+    u0s: HexaFloat,
+    k: TripleFloat,
+    w: TripleFloat,
+    a0s: TripleFloat,
+    betas: TripleFloat,
 ) -> HexaFloat:
     """
     Evaluate the residual vector of the bifurcation equations.
 
-    Residuals combine mass continuity at the junction and wall-law balances.
+    Residuals combine the outgoing characteristics, mass continuity at the junction
+    and wall-law balances.
 
     Parameters
     ----------
     u : HexaFloat
         Current state vector [u1, u2, u3, A1^(1/4), A2^(1/4), A3^(1/4)].
+    k : TripleFloat
+        Characteristic coefficients sqrt(1.5 * gamma) of the three vessels.
+    w : TripleFloat
+        Outgoing characteristic variables of the three vessels at the vessel-end state.
     a0s : TripleFloat
         Reference (unstressed) cross-sectional areas.
     betas : TripleFloat
@@ -179,9 +198,9 @@ def calculate_f_bifurcation(
     u52 = u0s[4] * u0s[4]
     u62 = u0s[5] * u0s[5]
 
-    f1 = 0  # U[0] + 4.0 * k[0] * U[3] - W[0]
-    f2 = 0  # U[1] - 4.0 * k[1] * U[4] - W[1]
-    f3 = 0  # U[2] - 4.0 * k[2] * U[5] - W[2]
+    f1 = u0s[0] + 4.0 * k[0] * u0s[3] - w[0]
+    f2 = u0s[1] - 4.0 * k[1] * u0s[4] - w[1]
+    f3 = u0s[2] - 4.0 * k[2] * u0s[5] - w[2]
     f4 = u0s[0] * (u42 * u42) - u0s[1] * (u52 * u52) - u0s[2] * (u62 * u62)
 
     f5 = betas[0] * (u42 * jnp.sqrt(1 / a0s[0]) - 1.0) - (

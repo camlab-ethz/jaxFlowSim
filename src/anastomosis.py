@@ -89,13 +89,17 @@ def solve_anastomosis(
     k = jnp.sqrt(1.5 * gammas)
 
     # Assemble Jacobian and solve nonlinear system
-    j = calculate_jacobian_anastomosis(u0, k, a0s, betas)
+    w = jnp.array(
+        [
+            u0[0] + 4.0 * k[0] * u0[3],
+            u0[1] + 4.0 * k[1] * u0[4],
+            u0[2] - 4.0 * k[2] * u0[5],
+        ]
+    )
     u = newton_raphson(
-        calculate_f_anastomosis,
-        j,
+        lambda x: calculate_f_anastomosis(x, k, w, a0s, betas),
+        lambda x: calculate_jacobian_anastomosis(x, k, a0s, betas),
         u0,
-        a0s,
-        betas,
     )
 
     # Post-process solution into physical quantities
@@ -174,7 +178,7 @@ def calculate_jacobian_anastomosis(
 
 @jaxtyped(typechecker=typechecker)
 def calculate_f_anastomosis(
-    u: HexaFloat, a0s: TripleFloat, betas: TripleFloat
+    u: HexaFloat, k: TripleFloat, w: TripleFloat, a0s: TripleFloat, betas: TripleFloat
 ) -> HexaFloat:
     """
     Evaluate the residual vector of the anastomosis equations.
@@ -185,6 +189,10 @@ def calculate_f_anastomosis(
     ----------
     u : HexaFloat
         Current state vector [u1, u2, u3, A1^(1/4), A2^(1/4), A3^(1/4)].
+    k : TripleFloat
+        Characteristic coefficients sqrt(1.5 * gamma) of the vessels.
+    w : TripleFloat
+        Outgoing characteristic variables of the three vessels at the vessel-end state.
     a0s : TripleFloat
         Reference (unstressed) cross-sectional areas.
     betas : TripleFloat
@@ -202,9 +210,9 @@ def calculate_f_anastomosis(
     u52 = u[4] ** 2
     u62 = u[5] ** 2
 
-    f1 = 0.0
-    f2 = 0.0
-    f3 = 0.0
+    f1 = u[0] + 4.0 * k[0] * u[3] - w[0]
+    f2 = u[1] + 4.0 * k[1] * u[4] - w[1]
+    f3 = u[2] - 4.0 * k[2] * u[5] - w[2]
     f4 = u[0] * u42**2 + u[1] * u52**2 - u[2] * u62**2
 
     f5 = beta1 * (u42 * jnp.sqrt(1 / a01) - 1.0) - beta3 * (

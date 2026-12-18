@@ -78,8 +78,12 @@ def solve_conjunction(
     k = jnp.append(jnp.sqrt(1.5 * gammas), rho)
 
     # assemble Jacobian and solve nonlinear system
-    j = calculate_jacobian_conjunction(u0, k, a0s, betas)
-    u = newton_raphson(calculate_f_conjunction, j, u0, a0s, betas)
+    w = jnp.array([u0[0] + 4.0 * k[0] * u0[2], u0[1] - 4.0 * k[1] * u0[3]])
+    u = newton_raphson(
+        lambda x: calculate_f_conjunction(x, k, w, a0s, betas),
+        lambda x: calculate_jacobian_conjunction(x, k, a0s, betas),
+        u0,
+    )
 
     # post-process to physical variables
     return update_conjunction(u, a0s, betas, gammas, p_exts)
@@ -137,7 +141,7 @@ def calculate_jacobian_conjunction(
 
 @jaxtyped(typechecker=typechecker)
 def calculate_f_conjunction(
-    u0: QuadFloat, a0s: PairFloat, betas: PairFloat
+    u0: QuadFloat, k: TripleFloat, w: PairFloat, a0s: PairFloat, betas: PairFloat
 ) -> QuadFloat:
     """
     Calculates the Jacobian matrix for the conjunction problem.
@@ -145,6 +149,7 @@ def calculate_f_conjunction(
     Parameters:
     u0 (QuadFloat): Initial guess for the solution vector.
     k (TripleFloat): Array of k parameters.
+    w (PairFloat): Outgoing characteristic variables of vessels 1 and 2 at the vessel-end state.
     a0s (PairFloat): Reference cross-sectional areas for vessels 1 and 2.
     betas (PairFloat): Stiffness coefficients for vessels 1 and 2.
 
@@ -161,8 +166,8 @@ def calculate_f_conjunction(
     u32 = u0[2] * u0[2]
     u42 = u0[3] * u0[3]
 
-    f1 = 0
-    f2 = 0
+    f1 = u0[0] + 4.0 * k[0] * u0[2] - w[0]
+    f2 = u0[1] - 4.0 * k[1] * u0[3] - w[1]
     f3 = u0[0] * u32 * u32 - u0[1] * u42 * u42
 
     f4 = beta1 * (u32 * jnp.sqrt(1 / a01) - 1.0) - +beta2 * (

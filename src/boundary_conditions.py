@@ -376,12 +376,8 @@ def three_element_windkessel(
             ul + sgamma * (ssal - 1.25 * jnp.sqrt(jnp.sqrt(a)))
         ) - ba0 * 0.5 / jnp.sqrt(a)
 
-    def newton_solver(x0):
-        xn = x0 - fun(x0) / dfun(x0)
-
-        return xn
-
-    a = newton_solver(a)
+    # ten Newton updates
+    a = lax.fori_loop(0, 10, lambda _, x: x - fun(x) / dfun(x), a)
 
     us = (pressure(a, a0, beta, p_ext) - p_out) / (a * wks[0])
 
