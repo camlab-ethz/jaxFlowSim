@@ -9,8 +9,7 @@ arterial networks. It provides functions to:
                     interior (MUSCL), and outlet/junction boundary updates.
 - muscl:            Apply the MUSCL reconstruction and flux computation.
 - compute_flux:     Compute physical fluxes for conserved variables.
-- super_bee and helpers:
-                    Apply the Superbee limiter to ensure monotonicity.
+- van_albada:       van Albada limiter.
 - compute_limiter / compute_limiter_idx:
                     Compute slope limiters for each cell or along a specified row.
 
@@ -58,6 +57,9 @@ from src.types import (
     StridesReduced,
 )
 from src.utils import pressure_sa, wave_speed_sa
+
+# relative change per cell below which the limiter treats the solution as flat
+LIMITER_WIDTH = 5e-4
 
 
 @jaxtyped(typechecker=typechecker)
@@ -645,8 +647,13 @@ def muscl(
 
     # Compute limited slopes for area and flow
     inv_dx_temp = jnp.concatenate((inv_dx, jnp.array([inv_dx[-1]])))
-    limiter_a = compute_limiter(va, inv_dx_temp)
-    limiter_q = compute_limiter(vq, inv_dx_temp)
+    # Reference slopes of the limiter: A0 / dx for the area, A0 c0 / dx for the flow
+    a0_ghost = jnp.concatenate((a0[:1], a0, a0[-1:]))
+    dx_ghost = jnp.concatenate((dx[:1], dx, dx[-1:]))
+    ref_a = a0_ghost / dx_ghost
+    ref_q = ref_a * vmap(wave_speed_sa)(jnp.sqrt(a0_ghost), gamma_ghost)
+    limiter_a = compute_limiter(va, inv_dx_temp, ref_a)
+    limiter_q = compute_limiter(vq, inv_dx_temp, ref_q)
 
     # Reconstruct left and right states at cell faces
     half_dx_temp = jnp.concatenate(
@@ -708,8 +715,8 @@ def muscl(
     u_star2 = jnp.where(masks[1, :], u_star3, u_star2)
     u_star = u_star2[:, 1:-1]
 
-    limiter_a = compute_limiter_idx(u_star, 0, inv_dx_temp)
-    limiter_q = compute_limiter_idx(u_star, 1, inv_dx_temp)
+    limiter_a = compute_limiter_idx(u_star, 0, inv_dx_temp, ref_a)
+    limiter_q = compute_limiter_idx(u_star, 1, inv_dx_temp, ref_q)
     slopes_a = vmap(lambda a, b: a * b)(limiter_a, half_dx_temp)
     slopes_q = vmap(lambda a, b: a * b)(limiter_q, half_dx_temp)
 
@@ -781,58 +788,30 @@ def compute_flux(
 
 
 @jaxtyped(typechecker=typechecker)
-def max_mod(a: SimDatSingle, b: SimDatSingle) -> SimDatSingle:
+def van_albada(du: SimDatDouble, ref: SimDatSingle) -> SimDatSingle:
     """
-    Maximum modulus limiter helper: max(a, b).
-
-    Parameters
-    ----------
-    a, b
-        Arrays of candidate slope ratios.
-
-    Returns
-    -------
-    elementwise maximum of a and b.
-    """
-    return jnp.where(a > b, a, b)
-
-
-@jaxtyped(typechecker=typechecker)
-def min_mod(a: SimDatSingle, b: SimDatSingle) -> SimDatSingle:
-    """
-    Minmod limiter helper: returns 0 if signals change sign, else min(\\|a\\|,\\|b\\|).
-
-    Parameters
-    ----------
-    a, b
-        Arrays of forward/backward differences scaled by dx.
-
-    Returns
-    -------
-    elementwise minmod of a and b.
-    """
-    return jnp.where((a <= 0.0) | (b <= 0.0), 0.0, jnp.where(a < b, a, b))
-
-
-@jaxtyped(typechecker=typechecker)
-def super_bee(du: SimDatDouble) -> SimDatSingle:
-    """
-    Superbee flux limiter combining min_mod and max_mod for sharp resolution.
+    Van Albada limiter: (a (b^2 + eps) + b (a^2 + eps)) / (a^2 + b^2 + 2 eps).
 
     Parameters
     ----------
     du
-        2×N array where du[0] = forward diff, du[1] = backward diff.
+        2×N array of backward (a) and forward (b) differences.
+    ref
+        Reference slope per cell; eps = (LIMITER_WIDTH * ref)^2.
 
     Returns
     -------
-    limited slopes for each cell interface.
+    Limited slopes.
     """
-    return max_mod(min_mod(du[0, :], 2 * du[1, :]), min_mod(2 * du[0, :], du[1, :]))
+    a, b = du[0, :], du[1, :]
+    eps = (LIMITER_WIDTH * ref) ** 2
+    return (a * (b * b + eps) + b * (a * a + eps)) / (a * a + b * b + 2.0 * eps)
 
 
 @jaxtyped(typechecker=typechecker)
-def compute_limiter(u: SimDatSingle, inv_dx: SimDatSingleReduced) -> SimDatSingle:
+def compute_limiter(
+    u: SimDatSingle, inv_dx: SimDatSingleReduced, ref: SimDatSingle
+) -> SimDatSingle:
     """
     Compute slope limiter values for all cell faces.
 
@@ -842,6 +821,8 @@ def compute_limiter(u: SimDatSingle, inv_dx: SimDatSingleReduced) -> SimDatSingl
         Extended array of primitive variable (with ghost points).
     inv_dx
         Array of inverse spatial steps for each interval.
+    ref
+        Reference slope of the limiter for each cell.
 
     Returns
     -------
@@ -849,20 +830,23 @@ def compute_limiter(u: SimDatSingle, inv_dx: SimDatSingleReduced) -> SimDatSingl
     """
     # Compute forward/backward scaled differences
     du = vmap(lambda a, b: a * b)(jnp.diff(u), inv_dx)
-    # Stack for minmod/superbee
-    return super_bee(
+    return van_albada(
         jnp.stack(
             (
                 jnp.concatenate((jnp.array([0.0]), du)),
                 jnp.concatenate((du, jnp.array([0.0]))),
             )
-        )
+        ),
+        ref,
     )
 
 
 @jaxtyped(typechecker=typechecker)
 def compute_limiter_idx(
-    u: SimDatDouble, idx: StaticScalarInt, inv_dx: SimDatSingleReduced
+    u: SimDatDouble,
+    idx: StaticScalarInt,
+    inv_dx: SimDatSingleReduced,
+    ref: SimDatSingle,
 ) -> SimDatSingle:
     """
     Compute slope limiter for a specific row of a multi-variable array.
@@ -875,17 +859,20 @@ def compute_limiter_idx(
         Row index (0 for q, 1 for a).
     inv_dx
         Inverse spatial steps.
+    ref
+        Reference slope of the limiter for each cell.
 
     Returns
     -------
     limiter values for each cell face of the specified variable.
     """
     du = vmap(lambda a, b: a * b)(jnp.diff(u[idx, :]), inv_dx)
-    return super_bee(
+    return van_albada(
         jnp.stack(
             (
                 jnp.concatenate((jnp.array([0.0]), du)),
                 jnp.concatenate((du, jnp.array([0.0]))),
             )
-        )
+        ),
+        ref,
     )
