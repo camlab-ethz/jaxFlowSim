@@ -87,6 +87,7 @@ VERBOSE = True
     edges,
     vessel_names,
     cardiac_T,
+    plan,
 ) = config_simulation(CONFIG_FILENAME)
 
 # Initialize timing variables
@@ -117,6 +118,7 @@ sim_dat, t, P = block_until_ready(
         masks,
         strides,
         edges,
+        plan,
     )
 )
 

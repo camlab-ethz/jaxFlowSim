@@ -46,12 +46,14 @@ from src.check_conv import check_conv, compute_conv_error, print_conv_error
 from src.initialise import (
     build_arterial_network,
     build_blood,
+    junction_plan,
     load_config,
     make_results_folder,
 )
 from src.IOutils import save_temp_data
 from src.solver import compute_dt, solve_model
 from src.types import (
+    JunctionPlan,
     PressureReturn,
     SimulationStepArgs,
     SimulationStepArgsUnsafe,
@@ -112,6 +114,7 @@ def config_simulation(
     StaticEdges,
     Strings,
     StaticScalarFloat,
+    JunctionPlan,
 ]:
     """
     Load config, build network and blood, and initialize simulation data arrays.
@@ -159,6 +162,8 @@ def config_simulation(
         List of vessel identifiers corresponding to `edges`.
     cardiac_period : StaticScalarFloat
         Duration of one cardiac cycle (seconds).
+    plan : JunctionPlan
+        Vessel ends grouped by kind, for the batched outlet and junction solves.
     """
     # Load YAML configuration
     data = load_config(input_filename)
@@ -213,6 +218,7 @@ def config_simulation(
         edges,
         vessel_names,
         cardiac_t,
+        junction_plan(sim_dat_const_aux, edges),
     )
 
 
@@ -230,6 +236,7 @@ def simulation_loop_unsafe(
     masks: Masks,
     strides: Strides,
     edges: Edges,
+    plan: JunctionPlan,
     upper: StaticScalarInt = 100000,
 ) -> tuple[SimDat, TimepointsReturn, PressureReturn]:
     """
@@ -266,6 +273,8 @@ def simulation_loop_unsafe(
         Sampling strides for pressure snapshots.
     edges : Edges
         Connectivity graph of vessels.
+    plan : JunctionPlan
+        Vessel ends grouped by kind (``junction_plan``).
     upper : StaticScalarInt, optional
         Maximum number of time steps (default: 100000).
 
@@ -321,6 +330,7 @@ def simulation_loop_unsafe(
             masks,
             strides[:, :2],
             edges,
+            plan,
         )
         # 3) Update simulation time (wrap around cardiac cycle)
         t = (t + dt) % sim_dat_const_aux[0, 0]
@@ -394,6 +404,7 @@ def simulation_loop(
     masks: Masks,
     strides: Strides,
     edges: Edges,
+    plan: JunctionPlan,
 ) -> tuple[SimDat, TimepointsReturn, PressureReturn]:
     """
     Run time-stepping loop with convergence checks and early exit.
@@ -434,6 +445,8 @@ def simulation_loop(
         Sampling strides for pressure snapshots.
     edges : Edges
         Connectivity graph of vessels.
+    plan : JunctionPlan
+        Vessel ends grouped by kind (``junction_plan``).
 
     Returns
     -------
@@ -538,6 +551,7 @@ def simulation_loop(
             masks,
             strides[:, :2],
             edges,
+            plan,
         )
 
         # 2) If we've reached next snapshot time, record pressure
@@ -684,10 +698,11 @@ def run_simulation_unsafe(
         edges,
         _,
         _,
+        plan,
     ) = config_simulation(config_filename, make_results_folder_bool)
 
     # JIT-compile the unsafe loop (n, b, and upper bound are static)
-    sim_loop_unsafe_jit = partial(jit, static_argnums=(0, 1, 12))(
+    sim_loop_unsafe_jit = partial(jit, static_argnums=(0, 1, 13))(
         simulation_loop_unsafe
     )
 
@@ -706,6 +721,7 @@ def run_simulation_unsafe(
             masks,
             strides,
             edges,
+            plan,
             upper=120000,
         )
     )
@@ -758,6 +774,7 @@ def run_simulation(
         edges,
         _,
         _,
+        plan,
     ) = config_simulation(config_filename, make_results_folder_bool)
 
     # JIT-compile the safe loop (n, b, j static)
@@ -779,6 +796,7 @@ def run_simulation(
             masks,
             strides,
             edges,
+            plan,
         )
     )
 

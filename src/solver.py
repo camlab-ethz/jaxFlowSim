@@ -7,6 +7,7 @@ arterial networks. It provides functions to:
 - compute_dt:       Determine the stable time step via the CFL condition.
 - solve_model:      Advance the solution by one time step, applying inlet,
                     interior (MUSCL), and outlet/junction boundary updates.
+- solve_ends:       Solve the outlets and the junctions of each kind in one batched call.
 - muscl:            Apply the MUSCL reconstruction and flux computation.
 - compute_flux:     Compute physical fluxes for conserved variables.
 - van_albada:       van Albada limiter.
@@ -30,7 +31,7 @@ Dependencies
 from functools import partial
 
 import jax.numpy as jnp
-from jax import jit, lax, vmap
+from jax import jit, vmap
 from jaxtyping import jaxtyped
 from beartype import beartype as typechecker
 
@@ -41,10 +42,10 @@ from src.conjunctions import solve_conjunction
 from src.types import (
     Edges,
     InputData,
+    JunctionPlan,
     Masks,
     MasksPadded,
     ScalarFloat,
-    ScalarInt,
     SimDat,
     SimDatAux,
     SimDatConst,
@@ -53,7 +54,6 @@ from src.types import (
     SimDatSingle,
     SimDatSingleReduced,
     StaticScalarInt,
-    Strides,
     StridesReduced,
 )
 from src.utils import pressure_sa, wave_speed_sa
@@ -100,6 +100,121 @@ def compute_dt(
     return dt
 
 
+def outlet_state(
+    j, dt, sim_dat, sim_dat_aux, sim_dat_const, sim_dat_const_aux, strides
+):
+    """New state (u, q, a, c, p) of the last cell of outlet vessel j and its Windkessel pressure."""
+    end = strides[j, 1]
+    us = jnp.array([sim_dat[0, end - 1], sim_dat[0, end - 2]])
+    cs = jnp.array([sim_dat[3, end - 1], sim_dat[3, end - 2]])
+    ps = jnp.array([sim_dat[4, end - 1], sim_dat[4, end - 2], sim_dat[4, end - 3]])
+    u, q, a, c, pl, pc = set_outlet_bc(
+        dt,
+        us,
+        sim_dat[1, end - 1],
+        sim_dat[2, end - 1],
+        cs,
+        ps,
+        sim_dat_aux[j, 2],
+        sim_dat_aux[j, :2],
+        sim_dat_const[0, end - 1],
+        sim_dat_const[1, end - 1],
+        sim_dat_const[2, end - 1],
+        sim_dat_const[-1, end - 1],
+        sim_dat_const[4, end - 1],
+        sim_dat_const_aux[j, 2],
+        sim_dat_const_aux[j, 3:7],
+    )
+    return jnp.array((u, q, a, c, pl)), pc
+
+
+def junction_state(solve, cells, sim_dat, sim_dat_const, *args):
+    """
+    New states of the vessel ends that meet at one junction, one row per quantity (u, q, a, c, p).
+
+    ``cells`` are the cells of these ends, ``solve`` is the solver of the junction kind; it returns
+    the velocities of all ends, then their flow rates, areas, wave speeds and pressures.
+    """
+    out = solve(
+        sim_dat[0, cells],
+        sim_dat[2, cells],
+        sim_dat_const[0, cells],
+        sim_dat_const[1, cells],
+        sim_dat_const[2, cells],
+        sim_dat_const[4, cells],
+        *args,
+    )
+    return jnp.array(out).reshape(5, -1)
+
+
+def solve_ends(
+    b,
+    dt,
+    rho,
+    sim_dat,
+    sim_dat_aux,
+    sim_dat_const,
+    sim_dat_const_aux,
+    strides,
+    edges,
+    plan,
+):
+    """
+    Apply the outlet and junction conditions of one time step.
+
+    The vessels of each group of ``plan`` are solved in one batched call. All groups read the state after
+    the MUSCL update; each solved end is written to its cell and the b ghost cells next to it. The cells
+    read and written by different ends are disjoint.
+    """
+    ends, starts = strides[:, 1] - 1, strides[:, 0]
+    new = sim_dat
+
+    def write(dat, first, states):
+        """Set the cells first .. first + b of every end to its state; first is (m, k), states (5, m, k)."""
+        cells = first[..., None] + jnp.arange(b + 1)
+        return dat.at[:, cells].set(states[..., None])
+
+    j = plan.outlet
+    if j.shape[0]:
+        states, pc = vmap(
+            lambda j: outlet_state(
+                j, dt, sim_dat, sim_dat_aux, sim_dat_const, sim_dat_const_aux, strides
+            ),
+            out_axes=(1, 0),
+        )(j)
+        new = write(new, ends[j][:, None], states[:, :, None])
+        sim_dat_aux = sim_dat_aux.at[j, 2].set(pc)
+
+    j = plan.bifurcation
+    if j.shape[0]:
+        cells = jnp.stack((ends[j], starts[edges[j, 4]], starts[edges[j, 5]]), axis=1)
+        states = vmap(
+            lambda c: junction_state(solve_bifurcation, c, sim_dat, sim_dat_const),
+            out_axes=1,
+        )(cells)
+        new = write(new, cells - jnp.array([0, b, b]), states)
+
+    j = plan.conjunction
+    if j.shape[0]:
+        cells = jnp.stack((ends[j], starts[edges[j, 7]]), axis=1)
+        states = vmap(
+            lambda c: junction_state(solve_conjunction, c, sim_dat, sim_dat_const, rho),
+            out_axes=1,
+        )(cells)
+        new = write(new, cells - jnp.array([0, b]), states)
+
+    j = plan.anastomosis
+    if j.shape[0]:
+        cells = jnp.stack((ends[j], ends[edges[j, 7]], starts[edges[j, 9]]), axis=1)
+        states = vmap(
+            lambda c: junction_state(solve_anastomosis, c, sim_dat, sim_dat_const),
+            out_axes=1,
+        )(cells)
+        new = write(new, cells - jnp.array([0, 0, b]), states)
+
+    return new, sim_dat_aux
+
+
 @partial(jit, static_argnums=(0, 1))
 @jaxtyped(typechecker=typechecker)
 def solve_model(
@@ -116,17 +231,15 @@ def solve_model(
     masks: Masks,
     strides: StridesReduced,
     edges: Edges,
+    plan: JunctionPlan,
 ) -> tuple[SimDat, SimDatAux]:
     """
     Advance the blood flow solution by one time step.
 
     1) Apply inlet boundary condition.
     2) Update interior cells using MUSCL scheme.
-    3) For each vessel outlet or junction, apply the appropriate condition:
-       - outlet BC
-       - bifurcation
-       - conjunction
-       - anastomosis
+    3) Apply the outlet and junction conditions, one batched solve per kind
+       (outlet, bifurcation, conjunction, anastomosis).
 
     Parameters
     ----------
@@ -156,6 +269,8 @@ def solve_model(
         Start/end indices for each vessel’s interior segment.
     edges
         Connectivity matrix defining graph topology.
+    plan
+        Vessel ends grouped by kind (``junction_plan``).
 
     Returns
     -------
@@ -214,365 +329,19 @@ def solve_model(
         )
     )
 
-    # --- 3) Outlet/junction updates for each vessel ---
-    def set_outlet_or_junction(
-        j: ScalarInt,
-        dat: tuple[
-            SimDat, SimDatAux, SimDatConst, SimDatConstAux, Edges, ScalarFloat, Strides
-        ],
-    ):
-        (
-            sim_dat,
-            sim_dat_aux,
-            sim_dat_const,
-            sim_dat_const_aux,
-            edges,
-            rho,
-            strides,
-        ) = dat
-        end = strides[j, 1]
-
-        # Outlet boundary for terminal vessels
-        def set_outlet_bc_wrapper(sim_dat: SimDat, sim_dat_aux: SimDatAux):
-            us = jnp.array([sim_dat[0, end - 1], sim_dat[0, end - 2]])
-            q1 = sim_dat[1, end - 1]
-            a1 = sim_dat[2, end - 1]
-            cs = jnp.array([sim_dat[3, end - 1], sim_dat[3, end - 2]])
-            ps = jnp.array(
-                [sim_dat[4, end - 1], sim_dat[4, end - 2], sim_dat[4, end - 3]]
-            )
-            pc = sim_dat_aux[j, 2]
-            wks = jnp.array(
-                [
-                    sim_dat_const_aux[j, 3],
-                    sim_dat_const_aux[j, 4],
-                    sim_dat_const_aux[j, 5],
-                    sim_dat_const_aux[j, 6],
-                ]
-            )
-            # Compute outlet BC updates
-            u, q, a, c, pl, pc = set_outlet_bc(
-                dt,
-                us,
-                q1,
-                a1,
-                cs,
-                ps,
-                pc,
-                sim_dat_aux[j, :2],
-                sim_dat_const[0, end - 1],
-                sim_dat_const[1, end - 1],
-                sim_dat_const[2, end - 1],
-                sim_dat_const[-1, end - 1],
-                sim_dat_const[4, end - 1],
-                sim_dat_const_aux[j, 2],
-                wks,
-            )
-            # Write back new state into ghost cells
-            temp = jnp.array((u, q, a, c, pl))
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, end - 1),
-            )
-            # Update auxiliary pressure for next cycle
-            sim_dat_aux = sim_dat_aux.at[j, 2].set(pc)
-            return sim_dat, sim_dat_aux
-
-        (sim_dat, sim_dat_aux) = lax.cond(
-            sim_dat_const_aux[j, 2] != 0,
-            set_outlet_bc_wrapper,
-            lambda x, y: (x, y),
-            sim_dat,
-            sim_dat_aux,
-        )
-
-        # Bifurcation junction
-        def solve_bifurcation_wrapper(sim_dat: SimDat):
-            d1_i = edges[j, 4]
-            d2_i = edges[j, 5]
-            d1_i_start = strides[d1_i, 0]
-            d2_i_start = strides[d2_i, 0]
-            us = jnp.array(
-                [sim_dat[0, end - 1], sim_dat[0, d1_i_start], sim_dat[0, d2_i_start]]
-            )
-            a = jnp.array(
-                [sim_dat[2, end - 1], sim_dat[2, d1_i_start], sim_dat[2, d2_i_start]]
-            )
-            a0s = jnp.array(
-                [
-                    sim_dat_const[0, end - 1],
-                    sim_dat_const[0, d1_i_start],
-                    sim_dat_const[0, d2_i_start],
-                ]
-            )
-            betas = jnp.array(
-                [
-                    sim_dat_const[1, end - 1],
-                    sim_dat_const[1, d1_i_start],
-                    sim_dat_const[1, d2_i_start],
-                ]
-            )
-            gammas = jnp.array(
-                [
-                    sim_dat_const[2, end - 1],
-                    sim_dat_const[2, d1_i_start],
-                    sim_dat_const[2, d2_i_start],
-                ]
-            )
-            p_exts = jnp.array(
-                [
-                    sim_dat_const[4, end - 1],
-                    sim_dat_const[4, d1_i_start],
-                    sim_dat_const[4, d2_i_start],
-                ]
-            )
-            # Solve junction equations
-            (
-                u1,
-                u2,
-                u3,
-                q1,
-                q2,
-                q3,
-                a1,
-                a2,
-                a3,
-                c1,
-                c2,
-                c3,
-                p1,
-                p2,
-                p3,
-            ) = solve_bifurcation(  # pylint: disable=E1111
-                us, a, a0s, betas, gammas, p_exts
-            )  # pylint: disable=E1111  # pylint: disable=E1111
-            # Update state arrays for each branch
-            temp1 = jnp.array((u1, q1, a1, c1, p1))
-            temp2 = jnp.array((u2, q2, a2, c2, p2))
-            temp3 = jnp.array((u3, q3, a3, c3, p3))
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp1[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, end - 1),
-            )
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp2[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, d1_i_start - b),
-            )
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp3[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, d2_i_start - b),
-            )
-            return sim_dat
-
-        sim_dat = lax.cond(
-            (sim_dat_const_aux[j, 2] == 0) * (edges[j, 3] == 2),
-            solve_bifurcation_wrapper,
-            lambda x: x,
-            sim_dat,
-        )
-
-        # Conjunction junction
-        def solve_conjunction_wrapper(sim_dat: SimDat, rho: ScalarFloat):
-            d_i = edges[j, 7]
-            d_i_start = strides[d_i, 0]
-            us = jnp.array([sim_dat[0, end - 1], sim_dat[0, d_i_start]])
-            a = jnp.array([sim_dat[2, end - 1], sim_dat[2, d_i_start]])
-            a0s = jnp.array(
-                [
-                    sim_dat_const[0, end - 1],
-                    sim_dat_const[0, d_i_start],
-                ]
-            )
-            betas = jnp.array(
-                [
-                    sim_dat_const[1, end - 1],
-                    sim_dat_const[1, d_i_start],
-                ]
-            )
-            gammas = jnp.array(
-                [
-                    sim_dat_const[2, end - 1],
-                    sim_dat_const[2, d_i_start],
-                ]
-            )
-            p_exts = jnp.array(
-                [
-                    sim_dat_const[4, end - 1],
-                    sim_dat_const[4, d_i_start],
-                ]
-            )
-            (u1, u2, q1, q2, a1, a2, c1, c2, p1, p2) = solve_conjunction(
-                us,
-                a,
-                a0s,
-                betas,
-                gammas,
-                p_exts,
-                rho,
-            )
-            temp1 = jnp.array((u1, q1, a1, c1, p1))
-            temp2 = jnp.array((u2, q2, a2, c2, p2))
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp1[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, end - 1),
-            )
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp2[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, d_i_start - b),
-            )
-            return sim_dat
-
-        sim_dat = lax.cond(
-            (sim_dat_const_aux[j, 2] == 0) * (edges[j, 3] != 2) * (edges[j, 6] == 1),
-            solve_conjunction_wrapper,
-            lambda x, _: x,
-            sim_dat,
-            rho,
-        )
-
-        # Anastomosis junction
-        def solve_anastomosis_wrapper(sim_dat: SimDat):
-            p1_i = edges[j, 7]
-            p2_i = edges[j, 8]
-            d = edges[j, 9]
-            p1_i_end = strides[p1_i, 1]
-            d_start = strides[d, 0]
-            us = jnp.array(
-                [
-                    sim_dat[0, end - 1],
-                    sim_dat[0, p1_i_end - 1],
-                    sim_dat[0, d_start],
-                ]
-            )
-            qs = jnp.array(
-                [
-                    sim_dat[1, end - 1],
-                    sim_dat[1, p1_i_end - 1],
-                    sim_dat[1, d_start],
-                ]
-            )
-            a = jnp.array(
-                [
-                    sim_dat[2, end - 1],
-                    sim_dat[2, p1_i_end - 1],
-                    sim_dat[2, d_start],
-                ]
-            )
-            cs = jnp.array(
-                [
-                    sim_dat[3, end - 1],
-                    sim_dat[3, p1_i_end - 1],
-                    sim_dat[3, d_start],
-                ]
-            )
-            ps = jnp.array(
-                [
-                    sim_dat[4, end - 1],
-                    sim_dat[4, p1_i_end - 1],
-                    sim_dat[4, d_start],
-                ]
-            )
-            a0s = jnp.array(
-                [
-                    sim_dat_const[0, end - 1],
-                    sim_dat_const[0, p1_i_end - 1],
-                    sim_dat_const[0, d_start],
-                ]
-            )
-            betas = jnp.array(
-                [
-                    sim_dat_const[1, end - 1],
-                    sim_dat_const[1, p1_i_end - 1],
-                    sim_dat_const[1, d_start],
-                ]
-            )
-            gammas = jnp.array(
-                [
-                    sim_dat_const[2, end - 1],
-                    sim_dat_const[2, p1_i_end - 1],
-                    sim_dat_const[2, d_start],
-                ]
-            )
-            p_exts = jnp.array(
-                [
-                    sim_dat_const[4, end - 1],
-                    sim_dat_const[4, p1_i_end - 1],
-                    sim_dat_const[4, d_start],
-                ]
-            )
-            # Only solve if branch index matches
-            u1, u2, u3, q1, q2, q3, a1, a2, a3, c1, c2, c3, p1, p2, p3 = lax.cond(
-                jnp.maximum(p1_i, p2_i) == j,
-                lambda: solve_anastomosis(
-                    us,
-                    a,
-                    a0s,
-                    betas,
-                    gammas,
-                    p_exts,
-                ),
-                lambda: jnp.concatenate(
-                    [
-                        us,
-                        qs,
-                        a,
-                        cs,
-                        ps,
-                    ]
-                ),
-            )
-            temp1 = jnp.array((u1, q1, a1, c1, p1))
-            temp2 = jnp.array((u2, q2, a2, c2, p2))
-            temp3 = jnp.array((u3, q3, a3, c3, p3))
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp1[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, end - 1),
-            )
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp2[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, p1_i_end - 1),
-            )
-            sim_dat = lax.dynamic_update_slice(
-                sim_dat,
-                temp3[:, jnp.newaxis] * jnp.ones(b + 1)[jnp.newaxis, :],
-                (0, d_start - b),
-            )
-            return sim_dat
-
-        sim_dat = lax.cond(
-            (sim_dat_const_aux[j, 2] == 0) * (edges[j, 3] != 2) * (edges[j, 6] == 2),
-            solve_anastomosis_wrapper,
-            lambda x: x,
-            sim_dat,
-        )
-
-        return (
-            sim_dat,
-            sim_dat_aux,
-            sim_dat_const,
-            sim_dat_const_aux,
-            edges,
-            rho,
-            strides,
-        )
-
-    # Loop over all vessels for junction handling
-    (sim_dat, sim_dat_aux, _, _, _, _, _) = lax.fori_loop(
-        0,
-        n,
-        set_outlet_or_junction,
-        (sim_dat, sim_dat_aux, sim_dat_const, sim_dat_const_aux, edges, rho, strides),
+    # --- 3) Outlet and junction conditions, one batched solve per kind ---
+    return solve_ends(
+        b,
+        dt,
+        rho,
+        sim_dat,
+        sim_dat_aux,
+        sim_dat_const,
+        sim_dat_const_aux,
+        strides,
+        edges,
+        plan,
     )
-
-    return sim_dat, sim_dat_aux
 
 
 @jaxtyped(typechecker=typechecker)

@@ -35,6 +35,7 @@ for network_name in network_names:
         edges,
         vessel_names,
         cardiac_T,
+        plan,
     ) = config_simulation("test/" + network_name + "/" + network_name + ".yml", verbose)
 
     # warmup step
@@ -56,6 +57,7 @@ for network_name in network_names:
             masks,
             strides,
             edges,
+            plan,
         )
     )
 
@@ -82,6 +84,7 @@ for network_name in network_names:
                 masks,
                 strides,
                 edges,
+                plan,
             )
         )
 

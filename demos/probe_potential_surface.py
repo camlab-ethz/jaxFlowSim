@@ -97,13 +97,14 @@ RESULTS_DIR = "results/potential_surface"  # where to save outputs
     edges,
     vessel_names,
     cardiac_period,
+    plan,
 ) = config_simulation(CONFIG_FILE)
 
 # For numerical stability, pick a moderate CFL number
 Ccfl = 0.5
 
 # JIT‐compile the "unsafe" simulation loop; treat N, B, and time‐slice as static
-SIM_LOOP = partial(jit, static_argnums=(0, 1, 12))(simulation_loop_unsafe)
+SIM_LOOP = partial(jit, static_argnums=(0, 1, 13))(simulation_loop_unsafe)
 
 # -----------------------------------------------------------------------------
 # 2) Run baseline simulation to get reference pressures
@@ -121,6 +122,7 @@ _, _, P_ref = SIM_LOOP(
     masks,
     strides,
     edges,
+    plan,
     NUM_TIME_STEPS,
 )
 
@@ -178,6 +180,7 @@ def loss(scale: jnp.ndarray) -> jnp.ndarray:
         masks,
         strides,
         edges,
+        plan,
         NUM_TIME_STEPS,
     )
 

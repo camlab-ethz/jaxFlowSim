@@ -68,6 +68,7 @@ VERBOSE = True
     edges,
     vessel_names,
     cardiac_T,
+    plan,
 ) = config_simulation(CONFIG_FILENAME)
 
 # Record the start time if verbose mode is enabled
@@ -75,7 +76,7 @@ if VERBOSE:
     starting_time = time.time_ns()
 
 # Set up and execute the base simulation loop using JIT compilation
-SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 12))(simulation_loop_unsafe)
+SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 13))(simulation_loop_unsafe)
 sim_dat_base, t_t_base, P_t_base = block_until_ready(
     SIM_LOOP_JIT(  # pylint: disable=E1102
         N,
@@ -90,6 +91,7 @@ sim_dat_base, t_t_base, P_t_base = block_until_ready(
         masks,
         strides,
         edges,
+        plan,
         upper=120000,
     )
 )
@@ -148,6 +150,7 @@ def sim_loop_jit_wrapper(ccfl_in, ls, r0s, es, r1s, r2s, ccs):
         masks,
         strides,
         edges,
+        plan,
         upper=120000,
     )
     return np.linalg.norm(P_t_base - p_t_new)
@@ -225,6 +228,7 @@ def quick_wrap(
         masks_in,
         strides_in,
         edges_in,
+        plan,
         upper=120000,
     )
     return np.linalg.norm(P_t_base - p_t_new)
@@ -359,6 +363,7 @@ def wrapped_linear(x: np.ndarray, var_index=4, func=SIM_LOOP_JIT) -> np.ndarray:
             masks,
             strides,
             edges,
+            plan,
             upper=120000,
         )
 

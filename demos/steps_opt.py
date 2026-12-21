@@ -82,6 +82,7 @@ VERBOSE = True
     edges,
     vessel_names,
     cardiac_T,
+    plan,
 ) = config_simulation(CONFIG_FILENAME)
 
 # Extract the network name from the configuration filename
@@ -171,6 +172,7 @@ sim_dat_out, t_out, P_out = block_until_ready(
         masks,
         strides,
         edges,
+        plan,
     )
 )
 
@@ -237,7 +239,7 @@ for m in steps:
         STARTING_TIME = time.time_ns()
 
     # Execute the simulation loop with a different step size
-    SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 12))(simulation_loop_unsafe)
+    SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 13))(simulation_loop_unsafe)
     sim_dat_out, t_t, P_t = block_until_ready(
         SIM_LOOP_JIT(  # pylint: disable=E1102
             N,
@@ -252,6 +254,7 @@ for m in steps:
             masks,
             strides,
             edges,
+            plan,
             upper=120000,
         )
     )

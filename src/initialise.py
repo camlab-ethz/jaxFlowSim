@@ -29,6 +29,7 @@ from src.types import (
     StaticBool,
     Dict,
     Dicts,
+    JunctionPlan,
     StaticInputDataSingle,
     StaticScalarFloat,
     StaticScalarInt,
@@ -574,6 +575,42 @@ def build_arterial_network(
         edges,
         vessel_names,
         input_data,
+    )
+
+
+def junction_plan(sim_dat_const_aux, edges) -> JunctionPlan:
+    """
+    Group the vessels by what happens at their downstream end.
+
+    Called once per network, outside the compiled functions: the sizes of the groups fix the shapes of the
+    batched solves. An anastomosis is listed once, under the later of its two parent vessels.
+
+    Parameters
+    ----------
+    sim_dat_const_aux
+        Per-vessel constants; column 2 is non-zero for an outlet vessel.
+    edges
+        Connectivity of the network; columns 3 to 9 are zero for an outlet vessel.
+
+    Returns
+    -------
+    JunctionPlan
+    """
+    outlet = sim_dat_const_aux[:, 2] != 0
+    # number of vessels that leave and that arrive at the end node of each vessel
+    leaving, arriving = edges[:, 3], edges[:, 6]
+    # of the two vessels that arrive at an anastomosis, the one with the larger index
+    later_parent = edges[:, 8]
+    bifurcation = leaving == 2
+    conjunction = (leaving == 1) & (arriving == 1)
+    anastomosis = (
+        (leaving == 1) & (arriving == 2) & (later_parent == np.arange(len(edges)))
+    )
+    return JunctionPlan(
+        *(
+            np.flatnonzero(m).astype(np.int32)
+            for m in (outlet, bifurcation, conjunction, anastomosis)
+        )
     )
 
 

@@ -74,6 +74,7 @@ VERBOSE = True
     edges,
     vessel_names,
     cardiac_T,
+    plan,
 ) = config_simulation(CONFIG_FILENAME)
 
 # Initialize lists to store time and pressure data for each simulation
@@ -81,7 +82,7 @@ t_t = []
 p_t = []
 
 # Set up and execute the simulation loop using JIT compilation
-SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 12))(simulation_loop_unsafe)
+SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 13))(simulation_loop_unsafe)
 # Initialize timing variables
 STARTING_TIME = 0.0
 
@@ -105,6 +106,7 @@ sim_dat, t_t, p_t = block_until_ready(
         masks,
         strides,
         edges,
+        plan,
         upper=120000,
     )
 )

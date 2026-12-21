@@ -46,6 +46,7 @@ VERBOSE = True
     edges,
     vessel_names,
     cardiac_T,
+    plan,
 ) = config_simulation(CONFIG_FILENAME)
 
 # Initialize timing variables

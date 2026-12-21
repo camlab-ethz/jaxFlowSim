@@ -66,12 +66,13 @@ def param_inf_numpyro(vessel_indices, var_indices, CONFIG_FILENAME):
         edges,
         vessel_names,
         cardiac_T,
+        plan,
     ) = config_simulation(CONFIG_FILENAME)
 
     UPPER = 1000
 
     # Set up and execute the simulation loop using JIT compilation
-    SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 12))(simulation_loop_unsafe)
+    SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 13))(simulation_loop_unsafe)
 
     def sim_loop_wrapper(params, upper=UPPER):
         """
@@ -102,6 +103,7 @@ def param_inf_numpyro(vessel_indices, var_indices, CONFIG_FILENAME):
             masks,
             strides,
             edges,
+            plan,
             upper=upper,
         )
         return sim_dat_wrapped, t_wrapped, p_wrapped
@@ -421,12 +423,13 @@ def param_inf_optax(vessel_indices, var_indices, CONFIG_FILENAME):
         edges,
         vessel_names,
         cardiac_T,
+        plan,
     ) = config_simulation(CONFIG_FILENAME)
 
     UPPER = 1000
 
     # Set up and execute the simulation loop using JIT compilation
-    SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 12))(simulation_loop_unsafe)
+    SIM_LOOP_JIT = partial(jit, static_argnums=(0, 1, 13))(simulation_loop_unsafe)
 
     num_vessels = len(vessel_indices)
 
@@ -459,6 +462,7 @@ def param_inf_optax(vessel_indices, var_indices, CONFIG_FILENAME):
             masks,
             strides,
             edges,
+            plan,
             upper=upper,
         )
         return sim_dat_wrapped, t_wrapped, p_wrapped

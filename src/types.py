@@ -17,7 +17,7 @@ across the codebase.
 
 import numpy as np
 from jaxtyping import Array, Float, Integer, Bool
-from typing import Callable, ParamSpec, TypeVar, TypeAlias
+from typing import Callable, NamedTuple, ParamSpec, TypeVar, TypeAlias
 
 # -----------------------------------------------------------------------------
 # Core simulation state arrays
@@ -173,6 +173,16 @@ Edges: TypeAlias = Integer[Array, "N 10"]  # type: ignore
 
 """NumPy array equivalent for Edges."""
 StaticEdges: TypeAlias = np.ndarray
+
+
+class JunctionPlan(NamedTuple):
+    """Indices of the vessels whose downstream end is an outlet, a bifurcation, a conjunction or an anastomosis."""
+
+    outlet: Integer[Array | np.ndarray, " _"]
+    bifurcation: Integer[Array | np.ndarray, " _"]
+    conjunction: Integer[Array | np.ndarray, " _"]
+    anastomosis: Integer[Array | np.ndarray, " _"]
+
 
 """Single string type (e.g., file path or vessel name)."""
 String: TypeAlias = str
